@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+"""
+Capstone: Public Dataset Analysis
+Runs statistical comparison with Benjamini-Hochberg multiple-testing control
+and writes structured outputs for cautious biological interpretation.
+"""
+
+import csv
+import json
+import math
+import os
+
+# ==============================================================================
+# CENTRALIZED PARAMETERS
+# ==============================================================================
+RAW_INPUT = "data/raw/expression_table.csv"
+ADJUSTED_OUT = "results/adjusted_gene_table.csv"
+SUMMARY_OUT = "results/interpretation_summary.json"
+
+FDR_THRESHOLD = 0.05
+MIN_ABS_LOG2FC = 1.0
+
+SAMPLE_DATA = """gene_id,gene_symbol,group_a_mean,group_b_mean,log2_fc,p_value,confounder_flag
+ENSG00000141510,TP53,110.2,480.6,-2.12,0.00004,none
+ENSG00000157764,BRAF,640.0,145.3,2.14,0.00009,none
+ENSG00000105329,TGFB1,310.5,205.1,0.60,0.03100,batch_or_age
+ENSG00000136997,MYC,520.4,190.8,1.44,0.00045,none
+ENSG00000075624,ACTB,5120.0,4980.0,0.04,0.74000,none
+ENSG00000184661,CDKN2A,95.4,340.2,-1.83,0.00021,none
+ENSG00000142208,AKT1,275.0,220.4,0.32,0.12000,batch_or_age
+ENSG00000112715,VEGFA,410.2,185.0,1.15,0.00420,none
+"""
+
+
+def ensure_input(path: str) -> None:
+    if not os.path.exists(path):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(SAMPLE_DATA.strip() + "\n")
+
+
+def benjamini_hochberg(p_values: list[float]) -> list[float]:
+    """Compute Benjamini-Hochberg false discovery rate (monotone adjusted p-values)."""
+    m = len(p_values)
+    if m == 0:
+        return []
+    indexed = sorted(enumerate(p_values), key=lambda x: x[1])
+    q_values = [0.0] * m
+    running_min = 1.0
+    for rank_idx in range(m - 1, -1, -1):
+        orig_idx, p_val = indexed[rank_idx]
+        rank = rank_idx + 1
+        raw_q = (p_val * m) / rank
+        running_min = min(running_min, raw_q, 1.0)
+        q_values[orig_idx] = round(running_min, 6)
+    return q_values
+
+
+def main() -> None:
+    ensure_input(RAW_INPUT)
+    os.makedirs(os.path.dirname(ADJUSTED_OUT), exist_ok=True)
+
+    records = []
+    with open(RAW_INPUT, newline="", encoding="utf-8") as f:
+        for row in csv.DictReader(f):
+            records.append({
+                "gene_id": row["gene_id"].strip(),
+                "gene_symbol": row["gene_symbol"].strip(),
+                "group_a_mean": float(row["group_a_mean"]),
+                "group_b_mean": float(row["group_b_mean"]),
+                "log2_fc": float(row["log2_fc"]),
+                "p_value": float(row["p_value"]),
+                "confounder_flag": row.get("confounder_flag", "unspecified").strip(),
+            })
+
+    fdr_values = benjamini_hochberg([r["p_value"] for r in records])
+    sig_hits = []
+
+    for rec, q_val in zip(records, fdr_values):
+        rec["fdr_bh"] = q_val
+        rec["neg_log10_fdr"] = round(-math.log10(max(q_val, 1e-300)), 4)
+        passes_fdr = q_val <= FDR_THRESHOLD
+        passes_fc = abs(rec["log2_fc"]) >= MIN_ABS_LOG2FC
+        rec["candidate_hit"] = passes_fdr and passes_fc
+        if rec["candidate_hit"]:
+            sig_hits.append(rec)
+
+    records.sort(key=lambda x: (not x["candidate_hit"], x["fdr_bh"], -abs(x["log2_fc"])))
+
+    fieldnames = [
+        "gene_id",
+        "gene_symbol",
+        "group_a_mean",
+        "group_b_mean",
+        "log2_fc",
+        "p_value",
+        "fdr_bh",
+        "neg_log10_fdr",
+        "confounder_flag",
+        "candidate_hit",
+    ]
+    with open(ADJUSTED_OUT, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(records)
+
+    summary = {
+        "biological_question": (
+            "Which genes show statistically supported expression differences between "
+            "compared groups after Benjamini-Hochberg multiple-testing control, and "
+            "how do confounders and study limitations constrain causal claims?"
+        ),
+        "total_genes_tested": len(records),
+        "fdr_threshold": FDR_THRESHOLD,
+        "min_abs_log2fc": MIN_ABS_LOG2FC,
+        "candidate_hits_count": len(sig_hits),
+        "candidate_genes": [h["gene_symbol"] for h in sig_hits],
+        "cautionary_notes": [
+            "Statistical association after FDR correction does not prove causality from observational data.",
+            "Check sample batch, platform normalization, and clinical covariates (such as age, stage, or treatment) before prioritizing targets.",
+            "Validate candidate genes in an independent cohort or functional assay.",
+        ],
+    }
+
+    with open(SUMMARY_OUT, "w", encoding="utf-8") as f:
+        json.dump(summary, f, indent=2)
+
+    print(f"Analysis complete. Found {len(sig_hits)} candidate hits across {len(records)} genes.")
+
+
+if __name__ == "__main__":
+    main()
